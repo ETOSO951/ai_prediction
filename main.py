@@ -49,12 +49,7 @@ def compute_rsi(series, window=14):
 
 
 def apply_triple_barrier(df, pt_pct=0.02, sl_pct=0.015, max_holding_days=5):
-    """
-    3. トリプルバリア法によるラベリング
-    - 上限バリア（利食い）: +pt_pct に先に到達 → Label = 1
-    - 下限バリア（損切り）: -sl_pct に先に到達 → Label = 0
-    - 垂直バリア（期限）  : max_holding_days 経過時点で判定終了
-    """
+    """トリプルバリア法によるラベリング"""
     closes = df["Close"].values
     highs = df["High"].values
     lows = df["Low"].values
@@ -78,7 +73,6 @@ def apply_triple_barrier(df, pt_pct=0.02, sl_pct=0.015, max_holding_days=5):
             hit_upper = future_high >= upper_barrier
             hit_lower = future_low <= lower_barrier
 
-            # 同日に上下両方に到達した場合は保守的に損切り（0）とみなす
             if hit_lower:
                 outcome_label = 0
                 outcome_return = -sl_pct
@@ -95,34 +89,29 @@ def apply_triple_barrier(df, pt_pct=0.02, sl_pct=0.015, max_holding_days=5):
 
 
 def create_features(stock_data, macro_dfs):
-    """1. 特徴量エンジニアリング（マクロ指標・VIX・中長期ラグの追加）"""
+    """特徴量エンジニアリング（マクロ指標・VIX・テクニカル指標の追加）"""
     data = pd.DataFrame(index=stock_data.index)
     for col in ["Open", "High", "Low", "Close", "Volume"]:
         data[col] = stock_data[col]
 
-    # マクロ指標の結合
     for name, series in macro_dfs.items():
         data[f"{name}_Close"] = series.reindex(data.index).ffill()
 
     data = data.dropna()
 
-    # 短期〜中長期のリターン（1, 2, 3, 5, 10, 20, 60日）
     for lag in [1, 2, 3, 5, 10, 20, 60]:
         data[f"Return_{lag}d"] = data["Close"].pct_change(lag)
 
-    # 移動平均乖離率（5, 10, 20, 25, 60, 75日）
     for win in [5, 10, 20, 25, 60, 75]:
         ma = data["Close"].rolling(win).mean()
         data[f"MA{win}_Diff"] = (data["Close"] - ma) / ma
 
-    # 日中変動・ボラティリティ
     data["Intraday_Return"] = (data["Close"] - data["Open"]) / data["Open"]
     data["High_Low_Range"] = (data["High"] - data["Low"]) / data["Close"]
     data["Volatility_5d"] = data["Return_1d"].rolling(5).std()
     data["Volatility_20d"] = data["Return_1d"].rolling(20).std()
     data["Volatility_60d"] = data["Return_1d"].rolling(60).std()
 
-    # オシレーター・バンド系
     data["RSI_14"] = compute_rsi(data["Close"], 14)
     ema12 = data["Close"].ewm(span=12, adjust=False).mean()
     ema26 = data["Close"].ewm(span=26, adjust=False).mean()
@@ -142,7 +131,6 @@ def create_features(stock_data, macro_dfs):
     data["Volume_Ratio_MA5"] = data["Volume"] / vol_ma5.replace(0, np.nan)
     data["Volume_Ratio_MA20"] = data["Volume"] / vol_ma20.replace(0, np.nan)
 
-    # マクロ指標の特徴量化（FX, 日経平均, S&P500, 米10年債, 原油, VIX）
     for name in macro_dfs.keys():
         col = f"{name}_Close"
         data[f"{name}_Return_1d"] = data[col].pct_change(1)
@@ -152,20 +140,17 @@ def create_features(stock_data, macro_dfs):
         data[f"{name}_MA5_Diff"] = (data[col] - ma5) / ma5.replace(0, np.nan)
         data[f"{name}_MA20_Diff"] = (data[col] - ma20) / ma20.replace(0, np.nan)
 
-    # VIXと米10年債利回りは水準（絶対値）自体も重要な意味を持つため追加
     if "VIX_Close" in data.columns:
         data["VIX_Level"] = data["VIX_Close"]
     if "TNX_Close" in data.columns:
         data["TNX_Level"] = data["TNX_Close"]
 
-    # 対日経平均の相対強度
     if "Index_Return_1d" in data.columns:
         data["Relative_Strength_1d"] = data["Return_1d"] - data["Index_Return_1d"]
         data["Relative_Strength_5d"] = data["Return_5d"] - data["Index_Return_5d"]
 
     data["DayOfWeek"] = data.index.dayofweek
 
-    # 特徴量カラム名の抽出
     exclude_cols = {"Open", "High", "Low", "Close", "Volume"} | {
         f"{name}_Close" for name in macro_dfs.keys()
     }
@@ -174,13 +159,9 @@ def create_features(stock_data, macro_dfs):
     return data, feature_cols
 
 
-def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=20):
-    """
-    4. TimeSeriesSplit を用いた 5. 特徴量選択 と 2. Optuna ハイパーパラメータ最適化
-    """
+def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=10):
     tscv = TimeSeriesSplit(n_splits=4, gap=max_holding_days)
 
-    # --- Step 1: ベースモデルで特徴量重要度を算出し、不要な特徴量を削除 ---
     importances = np.zeros(X_dev.shape[1])
     base_params = {
         "n_estimators": 300,
@@ -206,7 +187,6 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=2
         importances += model.feature_importances_ / tscv.n_splits
 
     imp_series = pd.Series(importances, index=X_dev.columns).sort_values(ascending=False)
-    # 重要度が0より大きい（予測に貢献している）特徴量のみを残す
     selected_features = imp_series[imp_series > 0].index.tolist()
     if len(selected_features) < 5:
         selected_features = imp_series.head(10).index.tolist()
@@ -214,10 +194,9 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=2
     X_dev_sel = X_dev[selected_features]
     top3_features = ", ".join(imp_series.head(3).index.tolist())
 
-    # --- Step 2: Optuna + TimeSeriesSplit でハイパーパラメータ最適化 ---
     def objective(trial):
         params = {
-            "n_estimators": 500,
+            "n_estimators": 300,
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.08, log=True),
             "num_leaves": trial.suggest_int("num_leaves", 7, 31),
             "max_depth": trial.suggest_int("max_depth", 3, 6),
@@ -260,7 +239,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=2
     study.optimize(objective, n_trials=n_trials)
 
     best_params = {
-        "n_estimators": 500,
+        "n_estimators": 300,
         "subsample_freq": 1,
         "importance_type": "gain",
         "random_state": 42,
@@ -279,7 +258,7 @@ def run_backtest_for_ticker(
     sl_pct=0.015,
     max_holding_days=5,
     top_entry_percent=25,
-    n_trials=20,
+    n_trials=10,
 ):
     try:
         stock_data = download_clean_data(ticker, period_data)
@@ -287,10 +266,7 @@ def run_backtest_for_ticker(
             print(f"[{ticker}] データが不足しているためスキップします。")
             return None
 
-        # 1. 特徴量の作成
         data, all_features = create_features(stock_data, macro_dfs)
-
-        # 3. トリプルバリア法でラベルと実現リターンを計算
         labels, realized_returns = apply_triple_barrier(
             data, pt_pct=pt_pct, sl_pct=sl_pct, max_holding_days=max_holding_days
         )
@@ -305,20 +281,16 @@ def run_backtest_for_ticker(
         y = historical_data["Target"]
         returns = historical_data["Realized_Return"]
 
-        # 開発データ(80%)と最終ウォークフォワード検証データ(20%)に分割
         n = len(X)
         dev_end = int(n * 0.80)
-
         X_dev, y_dev = X.iloc[:dev_end], y.iloc[:dev_end]
 
-        # 2, 4, 5: 特徴量選択とOptunaチューニング（TimeSeriesSplit使用）
         selected_features, top3_features, best_params = select_features_and_tune_optuna(
             X_dev, y_dev, max_holding_days=max_holding_days, n_trials=n_trials
         )
 
         X_sel = X[selected_features]
 
-        # 4. Walk-Forward Validation（60営業日ごとにモデルを再学習しながら未来を予測）
         step_size = 60
         test_indices = []
         pred_probs_list = []
@@ -326,7 +298,6 @@ def run_backtest_for_ticker(
 
         for start_idx in range(dev_end, n, step_size):
             end_idx = min(start_idx + step_size, n)
-            # ラベルのリークを防ぐため直近 max_holding_days 分を空けて学習データとする
             train_limit = start_idx - max_holding_days
             val_size = int(train_limit * 0.15)
             tr_end = train_limit - val_size
@@ -367,7 +338,6 @@ def run_backtest_for_ticker(
         avg_ret = selected_days.mean() * 100 if len(selected_days) > 0 else 0.0
         all_days_ret = test_returns.mean() * 100
 
-        # 最新日の予測（直近までの全データを使って学習）
         val_size_final = int(n * 0.15)
         final_model = lgb.LGBMClassifier(**best_params)
         final_model.fit(
@@ -405,22 +375,41 @@ def run_backtest_for_ticker(
 
 
 def main():
+    # 日本株を代表する25銘柄のリスト（主要セクターを網羅）
     tickers = [
-        "7974.T",  # 任天堂
-        "7203.T",  # トヨタ自動車
-        "6758.T",  # ソニーグループ
-        "9984.T",  # ソフトバンクグループ
-        "8306.T",  # 三菱UFJ
+        "7203.T",  # トヨタ自動車 (自動車)
+        "7267.T",  # 本田技研工業 (自動車)
+        "8306.T",  # 三菱UFJフィナンシャル・グループ (銀行)
+        "8316.T",  # 三井住友フィナンシャルグループ (銀行)
+        "8411.T",  # みずほフィナンシャルグループ (銀行)
+        "9984.T",  # ソフトバンクグループ (情報・通信)
+        "9432.T",  # 日本電信電話 / NTT (通信)
+        "9433.T",  # KDDI (通信)
+        "6758.T",  # ソニーグループ (電機・エンタメ)
+        "6501.T",  # 日立製作所 (電機・重電)
+        "6861.T",  # キーエンス (電気機器)
+        "7974.T",  # 任天堂 (ゲーム)
+        "8035.T",  # 東京エレクトロン (半導体製造装置)
+        "6920.T",  # レーザーテック (半導体関連)
+        "8058.T",  # 三菱商事 (総合商社)
+        "8001.T",  # 伊藤忠商事 (総合商社)
+        "2914.T",  # 日本たばこ産業 / JT (食料品・高配当)
+        "2503.T",  # キリンホールディングス (食料品)
+        "4502.T",  # 武田薬品工業 (医薬品)
+        "4568.T",  # 第一三共 (医薬品)
+        "3382.T",  # セブン＆アイ・ホールディングス (小売)
+        "4063.T",  # 信越化学工業 (化学)
+        "6301.T",  # 小松製作所 / コマツ (機械)
+        "8801.T",  # 三井不動産 (不動産)
+        "9020.T",  # 東日本旅客鉄道 / JR東日本 (陸運・インフラ)
     ]
     period_data = "10y"
 
-    # トリプルバリア法の設定（最大5営業日保有、+2.0%で利食い、-1.5%で損切り）
     pt_pct = 0.020
     sl_pct = 0.015
     max_holding_days = 5
-
     top_entry_percent = 25
-    n_trials = 20  # Optunaの試行回数（精度重視なら30〜50、速度重視なら10〜20）
+    n_trials = 50  # 25銘柄の処理時間を考慮し、1銘柄あたりの試行回数を10回に調整
 
     macro_dfs = download_macro_data(period_data)
     print(f"\n対象銘柄リスト ({len(tickers)}件) の一括バックテストを開始します...\n")
@@ -445,7 +434,7 @@ def main():
         df_results = pd.DataFrame(results)
 
         print("\n" + "=" * 120)
-        print("【 複数銘柄一括バックテスト・予測結果一覧（トリプルバリア法 × Optuna × Walk-Forward） 】")
+        print("【 25銘柄一括バックテスト・予測結果一覧（トリプルバリア法 × Optuna × Walk-Forward） 】")
         print("=" * 120)
         pd.set_option("display.max_columns", None)
         pd.set_option("display.width", 1200)
@@ -453,7 +442,7 @@ def main():
         print("=" * 120)
 
         today_str = datetime.date.today().strftime("%Y%m%d")
-        csv_filename = f"stock_prediction_results_{today_str}.csv"
+        csv_filename = f"top25_stock_prediction_results_{today_str}.csv"
         df_results.to_csv(csv_filename, index=False, encoding="utf-8-sig")
         print(f"結果をCSVファイルに保存しました: {csv_filename}")
     else:
