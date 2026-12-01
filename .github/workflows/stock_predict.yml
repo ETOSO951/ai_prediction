@@ -1,10 +1,10 @@
 name: Stock Price Prediction
 
-# 実行するタイミング（今回は手動での実行 ＋ 毎週月曜日の朝に自動実行）
+# 実行するタイミング
 on:
   workflow_dispatch: # GitHubの画面から手動で実行できるようにするボタン
   schedule:
-    - cron: '0 0 * * 1' # 毎週月曜日のUTC 0:00（日本時間なら月曜日の朝9:00）に自動実行
+    - cron: '0 0 * * 1-5' # 平日（月〜金）のUTC 0:00（日本時間なら朝9:00）に自動実行
 
 jobs:
   run-prediction:
