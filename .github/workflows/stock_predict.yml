@@ -1,14 +1,19 @@
 name: Stock Price Prediction
 
-# 実行するタイミング
+# 実行するタイミング（平日の毎日朝9:00 / UTC 0:00）
 on:
   workflow_dispatch: # GitHubの画面から手動で実行できるようにするボタン
   schedule:
-    - cron: '0 0 * * 1-5' # 平日（月〜金）のUTC 0:00（日本時間なら朝9:00）に自動実行
+    - cron: '0 0 * * 1-5' # 平日（月〜金）のUTC 0:00に自動実行
 
 jobs:
   run-prediction:
     runs-on: ubuntu-latest
+    
+    # GitHub Actionsからリポジトリにファイルを書き込む（プッシュする）ために必要
+    permissions:
+      contents: write
+
     steps:
       # 1. リポジトリのコードをGitHub上でチェックアウト
       - name: Checkout repository
@@ -26,6 +31,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 4. メインプログラムの実行
+      # 4. メインプログラムの実行（CSVファイルが生成される）
       - name: Run prediction script
         run: python main.py
+
+      # 5. 生成されたCSVファイルをGitHubに自動保存（コミット＆プッシュ）する
+      - name: Commit and push CSV results
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add stock_prediction_results_*.csv
+          git commit -m "Add automated prediction results" || echo "No changes to commit"
+          git push
