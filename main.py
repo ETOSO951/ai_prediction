@@ -1,4 +1,5 @@
 import datetime
+import os  # 追加: パス取得用
 import warnings
 import lightgbm as lgb
 import numpy as np
@@ -409,7 +410,7 @@ def main():
     sl_pct = 0.015
     max_holding_days = 5
     top_entry_percent = 25
-    n_trials = 50  # 25銘柄の処理時間を考慮し、1銘柄あたりの試行回数を10回に調整
+    n_trials = 50  # 25銘柄の処理時間を考慮し、1銘柄あたりの試行回数を調整
 
     macro_dfs = download_macro_data(period_data)
     print(f"\n対象銘柄リスト ({len(tickers)}件) の一括バックテストを開始します...\n")
@@ -443,8 +444,25 @@ def main():
 
         today_str = datetime.date.today().strftime("%Y%m%d")
         csv_filename = f"top25_stock_prediction_results_{today_str}.csv"
-        df_results.to_csv(csv_filename, index=False, encoding="utf-8-sig")
-        print(f"結果をCSVファイルに保存しました: {csv_filename}")
+        
+        # --- 変更点: 保存先の絶対パスを取得して表示・保存する ---
+        save_path = os.path.abspath(csv_filename)
+        try:
+            df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
+            print(f"結果をCSVファイルに正常に保存しました:")
+            print(f"保存先パス: {save_path}")
+            
+            # Google Colab環境の場合は自動ダウンロードも試みる
+            try:
+                from google.colab import files
+                files.download(save_path)
+                print("ブラウザへのダウンロードを開始しました。")
+            except ImportError:
+                pass 
+                
+        except Exception as e:
+            print(f"CSVファイルの保存に失敗しました: {e}")
+        # ----------------------------------------------------
     else:
         print("有効な結果が得られませんでした。")
 
