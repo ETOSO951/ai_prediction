@@ -1,6 +1,7 @@
 import datetime
 import os
 from pathlib import Path
+import subprocess
 import warnings
 import lightgbm as lgb
 import numpy as np
@@ -14,7 +15,7 @@ warnings.filterwarnings("ignore")
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
-# 東証プライム主力50銘柄（9613.Tを除外し、4307.T 野村総合研究所に変更）
+# 東証プライム主力50銘柄
 TICKER_DICT = {
     # 半導体・製造装置・電子部品
     "8035.T": ("東京エレクトロン", "半導体"),
@@ -80,9 +81,9 @@ TICKER_DICT = {
 
 
 def download_clean_data(ticker, period):
-    """株価データを取得し、エラーや上場廃止時は空のDataFrameを安全に返す"""
+    """株価データを取得（auto_adjust=Trueで株式分割・配当落ちのギャップを自動補正）"""
     try:
-        df = yf.download(ticker, period=period, progress=False, auto_adjust=False)
+        df = yf.download(ticker, period=period, progress=False, auto_adjust=True)
         if df is None or df.empty:
             return pd.DataFrame()
 
@@ -131,20 +132,24 @@ def compute_rsi(series, window=14):
 
 
 def apply_dynamic_triple_barrier(
-    df, pt_mult=1.8, sl_mult=1.3, max_holding_days=5, min_barrier=0.01, max_barrier=0.06
+    df, pt_mult=1.6, sl_mult=1.2, max_holding_days=5, min_barrier=0.012, max_barrier=0.055
 ):
-    """動的ボラティリティ・トリプルバリア法"""
+    """
+    動的ボラティリティ・トリプルバリア法
+    異常値の影響を受けにくいよう、日次リターンを±15%でクリップした上で20日標準偏差を計算
+    """
     closes = df["Close"].values
     highs = df["High"].values
     lows = df["Low"].values
 
-    daily_vol = pd.Series(closes).pct_change().rolling(20).std().bfill().fillna(0.015).values
+    clean_ret = pd.Series(closes).pct_change().clip(-0.15, 0.15)
+    daily_vol = clean_ret.rolling(20).std().bfill().fillna(0.015).values
     n = len(df)
 
     labels = np.full(n, np.nan)
     realized_returns = np.full(n, np.nan)
     current_pt_pct = np.clip(daily_vol * pt_mult, min_barrier, max_barrier)
-    current_sl_pct = np.clip(daily_vol * sl_mult, min_barrier * 0.8, max_barrier * 0.8)
+    current_sl_pct = np.clip(daily_vol * sl_mult, min_barrier * 0.75, max_barrier * 0.75)
 
     for i in range(n - max_holding_days):
         entry_price = closes[i]
@@ -374,8 +379,8 @@ def run_backtest_for_ticker(
     sector,
     macro_dfs,
     period_data="10y",
-    pt_mult=1.8,
-    sl_mult=1.3,
+    pt_mult=1.6,
+    sl_mult=1.2,
     max_holding_days=5,
     top_entry_percent=20,
     n_trials=20,
@@ -517,9 +522,9 @@ def run_backtest_for_ticker(
 
 
 def df_to_markdown_table(df):
-    """外部ライブラリ不要でDataFrameをMarkdownテーブルに変換する"""
+    """DataFrameをMarkdownテーブルに変換する"""
     if df.empty:
-        return "_該当する銘柄はありません。_\n"
+        return "_現在、条件を満たす「買い」シグナル該当銘柄はありません。_\n"
 
     df_disp = df.copy()
     badge_map = {
@@ -544,7 +549,7 @@ def df_to_markdown_table(df):
 
 
 def sort_results_df(results_list):
-    """結果リストをDataFrame化し、買い優先＆AUC降順にソートする"""
+    """結果リストを買い優先＆AUC降順にソートする"""
     df_results = pd.DataFrame(results_list)
     priority_map = {"買い(厳選)": 0, "買い": 1, "様子見": 2, "見送り(精度不足)": 3}
     df_results["_sort_key"] = df_results["最新AI判定"].map(priority_map).fillna(9)
@@ -556,13 +561,13 @@ def sort_results_df(results_list):
     return df_results
 
 
-def save_organized_results(df_results, verbose=False):
+def save_organized_results(df_results, stage_git=False):
     """
     1. results/YYYY-MM/stock_prediction_YYYYMMDD.csv (月別アーカイブ)
     2. results/latest_prediction.csv (最新全銘柄)
     3. results/buy_signals_latest.csv (買いシグナルのみ)
-    4. results/README.md (GitHub表示用Markdown表)
-    5. stock_prediction_results_YYYYMMDD.csv (旧YAML設定との互換用・ルート直下)
+    4. results/README.md ＆ ルート直下 README.md (GitHub表示用Markdown表)
+    5. Pythonから直接 `git add results/ README.md` を実行し、古いYAMLのままでもGitHubに強制保存
     """
     jst_tz = datetime.timezone(datetime.timedelta(hours=9))
     now_jst = datetime.datetime.now(jst_tz)
@@ -587,21 +592,21 @@ def save_organized_results(df_results, verbose=False):
     buy_path = base_dir / "buy_signals_latest.csv"
     df_buy.to_csv(buy_path, index=False, encoding="utf-8-sig")
 
-    # 4. 旧YAML(`git add stock_prediction_results_*.csv`)のままでも保存されるようにルート直下にも出力
+    # 4. 旧YAML互換用のルート直下CSV
     root_compat_path = Path.cwd() / f"stock_prediction_results_{today_str}.csv"
     df_results.to_csv(root_compat_path, index=False, encoding="utf-8-sig")
 
-    # 5. GitHub表示用 Markdownダッシュボード (results/README.md)
+    # 5. GitHub表示用 Markdownダッシュボード (results/README.md ＆ トップ画面のREADME.md)
     strict_buy_count = int((df_results["最新AI判定"] == "買い(厳選)").sum())
     normal_buy_count = int((df_results["最新AI判定"] == "買い").sum())
     avg_auc = float(df_results["AUC"].mean())
     high_auc_count = int((df_results["AUC"] >= 0.60).sum())
 
-    md_lines = [
+    md_content = "\n".join([
         "# 📈 AI株価予測ダッシュボード（東証プライム主力50銘柄）",
         "",
         f"**最終更新日時:** `{datetime_disp}`  ",
-        "**モデル仕様:** 動的ボラティリティ・トリプルバリア法（最大保有5営業日） × LightGBM（特徴量上位20個厳選・Optuna最適化） × Walk-Forward検証",
+        "**モデル仕様:** 動的ボラティリティ・トリプルバリア法（分割調整済・最大保有5営業日） × LightGBM（特徴量上位20個厳選・Optuna最適化） × Walk-Forward検証",
         "",
         "## 📌 本日のサマリー",
         f"- **解析完了銘柄数:** {len(df_results)} 銘柄",
@@ -622,28 +627,33 @@ def save_organized_results(df_results, verbose=False):
         df_to_markdown_table(df_results),
         "",
         "---",
-        "### 📁 フォルダ内のファイル構成",
-        "- `buy_signals_latest.csv` : 最新日の「買い(厳選)」「買い」シグナル銘柄のみのCSV",
-        "- `latest_prediction.csv` : 最新日の全50銘柄の結果CSV",
-        f"- `{month_str}/stock_prediction_{today_str}.csv` : 日次アーカイブCSV",
-    ]
+        "### 📁 保存ファイル構成 (`results/` ディレクトリ)",
+        "- `results/buy_signals_latest.csv` : 最新日の「買い(厳選)」「買い」シグナル銘柄のみのCSV",
+        "- `results/latest_prediction.csv` : 最新日の全50銘柄の結果CSV",
+        f"- `results/{month_str}/stock_prediction_{today_str}.csv` : 日次アーカイブCSV",
+    ])
 
-    readme_path = base_dir / "README.md"
-    readme_path.write_text("\n".join(md_lines), encoding="utf-8")
+    readme_results_path = base_dir / "README.md"
+    readme_results_path.write_text(md_content, encoding="utf-8")
 
-    if verbose:
-        print("\n✅ ディレクトリ整理・CSVおよびMarkdownダッシュボードの保存が完了しました:", flush=True)
-        print(f" 📄 GitHubダッシュボード: {readme_path}", flush=True)
-        print(f" 📁 買いシグナルCSV     : {buy_path} (該当: {len(df_buy)}銘柄)", flush=True)
-        print(f" 📁 最新全銘柄CSV       : {latest_path}", flush=True)
-        print(f" 📁 月別アーカイブCSV   : {dated_path}", flush=True)
-        print(f" 📁 ルート直下互換CSV   : {root_compat_path}", flush=True)
+    # リポジトリのトップページを開いただけで表が見えるようにルート直下のREADME.mdにも書き出す
+    readme_root_path = Path.cwd() / "README.md"
+    readme_root_path.write_text(md_content, encoding="utf-8")
+
+    # 【重要】YAML側が古い `git add stock_prediction_results_*.csv` のままでも
+    # 確実に results/ フォルダと README.md がコミットされるよう Python から git add を実行
+    if stage_git:
+        try:
+            subprocess.run(["git", "add", "results/", "README.md"], check=False)
+            print("\n✅ Gitステージング完了: results/ フォルダと README.md をコミット対象に登録しました。", flush=True)
+        except Exception as e:
+            print(f"Git add スキップ: {e}", flush=True)
 
 
 def main():
     period_data = "10y"
-    pt_mult = 1.8
-    sl_mult = 1.3
+    pt_mult = 1.6
+    sl_mult = 1.2
     max_holding_days = 5
     top_entry_percent = 20
     n_trials = 20
@@ -671,9 +681,8 @@ def main():
         )
         if res:
             results.append(res)
-            # 1銘柄完了するごとに途中経過を即座にファイル保存（中断対策）
             df_temp = sort_results_df(results)
-            save_organized_results(df_temp, verbose=False)
+            save_organized_results(df_temp, stage_git=False)
 
     if results:
         df_results = sort_results_df(results)
@@ -686,7 +695,8 @@ def main():
         print(df_results.to_string(index=False), flush=True)
         print("=" * 140, flush=True)
 
-        save_organized_results(df_results, verbose=True)
+        # 最終保存と同時に git add results/ README.md を自動実行
+        save_organized_results(df_results, stage_git=True)
     else:
         print("有効な結果が得られませんでした。", flush=True)
 
