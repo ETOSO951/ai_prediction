@@ -14,7 +14,7 @@ warnings.filterwarnings("ignore")
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
-# 東証プライム主力50銘柄（コード: (銘柄名, セクター)）
+# 東証プライム主力50銘柄（9613.Tを除外し、4307.T 野村総合研究所に変更）
 TICKER_DICT = {
     # 半導体・製造装置・電子部品
     "8035.T": ("東京エレクトロン", "半導体"),
@@ -58,7 +58,7 @@ TICKER_DICT = {
     "9433.T": ("KDDI", "通信"),
     "9434.T": ("ソフトバンク", "通信"),
     "7974.T": ("任天堂", "ゲーム"),
-    "9613.T": ("NTTデータグループ", "IT・情報"),
+    "4307.T": ("野村総合研究所(NRI)", "IT・情報"),
     # 化学・素材・エネルギー
     "4063.T": ("信越化学工業", "化学"),
     "5401.T": ("日本製鉄", "鉄鋼"),
@@ -80,19 +80,23 @@ TICKER_DICT = {
 
 
 def download_clean_data(ticker, period):
-    """株価データを取得し、マルチインデックス解除と日付の正規化を行う"""
-    df = yf.download(ticker, period=period, progress=False, auto_adjust=False)
-    if df.empty:
+    """株価データを取得し、エラーや上場廃止時は空のDataFrameを安全に返す"""
+    try:
+        df = yf.download(ticker, period=period, progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = pd.to_datetime(df.index).normalize()
+        df = df[~df.index.duplicated(keep="last")]
         return df
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    if df.index.tz is not None:
-        df.index = df.index.tz_localize(None)
-    df.index = pd.to_datetime(df.index).normalize()
-    df = df[~df.index.duplicated(keep="last")]
-    return df
+    except Exception as e:
+        print(f"[{ticker}] ダウンロードスキップ: {e}", flush=True)
+        return pd.DataFrame()
 
 
 def download_macro_data(period="10y"):
@@ -108,7 +112,7 @@ def download_macro_data(period="10y"):
         "VIX": "^VIX",      # VIX恐怖指数
     }
     macro_dfs = {}
-    print("マクロ経済・市場データを取得中...")
+    print("マクロ経済・市場データを取得中...", flush=True)
     for name, t in macro_tickers.items():
         df = download_clean_data(t, period)
         if not df.empty and "Close" in df.columns:
@@ -263,7 +267,7 @@ def create_features(stock_data, macro_dfs):
 
 
 def select_features_and_tune_optuna(
-    X_dev, y_dev, max_holding_days=5, n_trials=25, max_features=20
+    X_dev, y_dev, max_holding_days=5, n_trials=20, max_features=20
 ):
     """上位max_features個に特徴量を厳選し、Optunaでチューニング"""
     tscv = TimeSeriesSplit(n_splits=4, gap=max_holding_days)
@@ -374,13 +378,13 @@ def run_backtest_for_ticker(
     sl_mult=1.3,
     max_holding_days=5,
     top_entry_percent=20,
-    n_trials=25,
+    n_trials=20,
     max_features=20,
 ):
     try:
         stock_data = download_clean_data(ticker, period_data)
         if stock_data.empty or len(stock_data) < 600:
-            print(f"[{ticker} {company_name}] データが不足しているためスキップします。")
+            print(f" -> [{ticker} {company_name}] データ不足または上場廃止のためスキップします。", flush=True)
             return None
 
         data, all_features = create_features(stock_data, macro_dfs)
@@ -393,7 +397,7 @@ def run_backtest_for_ticker(
         data = data.dropna(subset=all_features).copy()
         historical_data = data.dropna(subset=["Target", "Realized_Return"]).copy()
         if len(historical_data) < 300:
-            print(f"[{ticker} {company_name}] 有効データ数が不足しているためスキップします。")
+            print(f" -> [{ticker} {company_name}] 有効データ数が不足しているためスキップします。", flush=True)
             return None
 
         historical_data["Target"] = historical_data["Target"].astype(int)
@@ -508,17 +512,16 @@ def run_backtest_for_ticker(
         }
 
     except Exception as e:
-        print(f"[{ticker} {company_name}] エラー発生: {e}")
+        print(f" -> [{ticker} {company_name}] エラー発生によりスキップ: {e}", flush=True)
         return None
 
 
 def df_to_markdown_table(df):
-    """外部ライブラリ(tabulate)不要でDataFrameを綺麗なMarkdownテーブルに変換する"""
+    """外部ライブラリ不要でDataFrameをMarkdownテーブルに変換する"""
     if df.empty:
         return "_該当する銘柄はありません。_\n"
 
     df_disp = df.copy()
-    # 視認性を高めるため判定にカラーアイコンを付与
     badge_map = {
         "買い(厳選)": "🟢 **買い(厳選)**",
         "買い": "🟡 **買い**",
@@ -540,9 +543,26 @@ def df_to_markdown_table(df):
     return "\n".join([header_line, sep_line] + rows) + "\n"
 
 
-def save_organized_results(df_results):
+def sort_results_df(results_list):
+    """結果リストをDataFrame化し、買い優先＆AUC降順にソートする"""
+    df_results = pd.DataFrame(results_list)
+    priority_map = {"買い(厳選)": 0, "買い": 1, "様子見": 2, "見送り(精度不足)": 3}
+    df_results["_sort_key"] = df_results["最新AI判定"].map(priority_map).fillna(9)
+    df_results = (
+        df_results.sort_values(by=["_sort_key", "AUC"], ascending=[True, False])
+        .drop(columns=["_sort_key"])
+        .reset_index(drop=True)
+    )
+    return df_results
+
+
+def save_organized_results(df_results, verbose=False):
     """
-    CSV3種類とGitHub閲覧用のMarkdownダッシュボード(results/README.md)を保存する
+    1. results/YYYY-MM/stock_prediction_YYYYMMDD.csv (月別アーカイブ)
+    2. results/latest_prediction.csv (最新全銘柄)
+    3. results/buy_signals_latest.csv (買いシグナルのみ)
+    4. results/README.md (GitHub表示用Markdown表)
+    5. stock_prediction_results_YYYYMMDD.csv (旧YAML設定との互換用・ルート直下)
     """
     jst_tz = datetime.timezone(datetime.timedelta(hours=9))
     now_jst = datetime.datetime.now(jst_tz)
@@ -554,24 +574,28 @@ def save_organized_results(df_results):
     month_dir = base_dir / month_str
     month_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 月別フォルダへのアーカイブCSV保存
+    # 1. 月別アーカイブCSV
     dated_path = month_dir / f"stock_prediction_{today_str}.csv"
     df_results.to_csv(dated_path, index=False, encoding="utf-8-sig")
 
-    # 2. 最新全銘柄CSV保存
+    # 2. 最新全銘柄CSV
     latest_path = base_dir / "latest_prediction.csv"
     df_results.to_csv(latest_path, index=False, encoding="utf-8-sig")
 
-    # 3. 買いシグナル銘柄のみのCSV保存
+    # 3. 買いシグナル銘柄のみのCSV
     df_buy = df_results[df_results["最新AI判定"].isin(["買い(厳選)", "買い"])].copy()
     buy_path = base_dir / "buy_signals_latest.csv"
     df_buy.to_csv(buy_path, index=False, encoding="utf-8-sig")
 
-    # 4. GitHub表示用 Markdownダッシュボード (results/README.md) の生成
-    strict_buy_count = (df_results["最新AI判定"] == "買い(厳選)").sum()
-    normal_buy_count = (df_results["最新AI判定"] == "買い").sum()
-    avg_auc = df_results["AUC"].mean()
-    high_auc_count = (df_results["AUC"] >= 0.60).sum()
+    # 4. 旧YAML(`git add stock_prediction_results_*.csv`)のままでも保存されるようにルート直下にも出力
+    root_compat_path = Path.cwd() / f"stock_prediction_results_{today_str}.csv"
+    df_results.to_csv(root_compat_path, index=False, encoding="utf-8-sig")
+
+    # 5. GitHub表示用 Markdownダッシュボード (results/README.md)
+    strict_buy_count = int((df_results["最新AI判定"] == "買い(厳選)").sum())
+    normal_buy_count = int((df_results["最新AI判定"] == "買い").sum())
+    avg_auc = float(df_results["AUC"].mean())
+    high_auc_count = int((df_results["AUC"] >= 0.60).sum())
 
     md_lines = [
         "# 📈 AI株価予測ダッシュボード（東証プライム主力50銘柄）",
@@ -580,7 +604,7 @@ def save_organized_results(df_results):
         "**モデル仕様:** 動的ボラティリティ・トリプルバリア法（最大保有5営業日） × LightGBM（特徴量上位20個厳選・Optuna最適化） × Walk-Forward検証",
         "",
         "## 📌 本日のサマリー",
-        f"- **解析対象銘柄数:** {len(df_results)} 銘柄",
+        f"- **解析完了銘柄数:** {len(df_results)} 銘柄",
         f"- **🟢 買い(厳選) シグナル:** **{strict_buy_count} 銘柄** （AUC 0.55以上 ＆ 勝率55%以上 ＆ 毎日平均より高リターン）",
         f"- **🟡 買い シグナル:** **{normal_buy_count} 銘柄** （AUC 0.55以上 ＆ 毎日平均より高リターン）",
         f"- **モデル全体平均AUC:** `{avg_auc:.4f}` （AUC 0.60以上の高適合銘柄: {high_auc_count}銘柄）",
@@ -607,11 +631,13 @@ def save_organized_results(df_results):
     readme_path = base_dir / "README.md"
     readme_path.write_text("\n".join(md_lines), encoding="utf-8")
 
-    print("\n✅ ディレクトリ整理・CSVおよびMarkdownダッシュボードの保存が完了しました:")
-    print(f" 📄 GitHubダッシュボード: {readme_path}")
-    print(f" 📁 買いシグナルCSV     : {buy_path} (該当: {len(df_buy)}銘柄)")
-    print(f" 📁 最新全銘柄CSV       : {latest_path}")
-    print(f" 📁 月別アーカイブCSV   : {dated_path}")
+    if verbose:
+        print("\n✅ ディレクトリ整理・CSVおよびMarkdownダッシュボードの保存が完了しました:", flush=True)
+        print(f" 📄 GitHubダッシュボード: {readme_path}", flush=True)
+        print(f" 📁 買いシグナルCSV     : {buy_path} (該当: {len(df_buy)}銘柄)", flush=True)
+        print(f" 📁 最新全銘柄CSV       : {latest_path}", flush=True)
+        print(f" 📁 月別アーカイブCSV   : {dated_path}", flush=True)
+        print(f" 📁 ルート直下互換CSV   : {root_compat_path}", flush=True)
 
 
 def main():
@@ -620,16 +646,16 @@ def main():
     sl_mult = 1.3
     max_holding_days = 5
     top_entry_percent = 20
-    n_trials = 25
+    n_trials = 20
     max_features = 20
 
     macro_dfs = download_macro_data(period_data)
     total_tickers = len(TICKER_DICT)
-    print(f"\n対象銘柄リスト ({total_tickers}銘柄) の一括バックテストを開始します...\n")
+    print(f"\n対象銘柄リスト ({total_tickers}銘柄) の一括バックテストを開始します...\n", flush=True)
 
     results = []
     for idx, (ticker, (company_name, sector)) in enumerate(TICKER_DICT.items(), 1):
-        print(f"[{idx}/{total_tickers}] 処理中: {ticker} ({company_name} / {sector}) ...")
+        print(f"[{idx}/{total_tickers}] 処理中: {ticker} ({company_name} / {sector}) ...", flush=True)
         res = run_backtest_for_ticker(
             ticker=ticker,
             company_name=company_name,
@@ -645,29 +671,24 @@ def main():
         )
         if res:
             results.append(res)
+            # 1銘柄完了するごとに途中経過を即座にファイル保存（中断対策）
+            df_temp = sort_results_df(results)
+            save_organized_results(df_temp, verbose=False)
 
     if results:
-        df_results = pd.DataFrame(results)
+        df_results = sort_results_df(results)
 
-        priority_map = {"買い(厳選)": 0, "買い": 1, "様子見": 2, "見送り(精度不足)": 3}
-        df_results["_sort_key"] = df_results["最新AI判定"].map(priority_map).fillna(9)
-        df_results = (
-            df_results.sort_values(by=["_sort_key", "AUC"], ascending=[True, False])
-            .drop(columns=["_sort_key"])
-            .reset_index(drop=True)
-        )
-
-        print("\n" + "=" * 140)
-        print("【 50銘柄一括バックテスト・予測結果一覧（動的トリプルバリア × 特徴量厳選 × AUCフィルタ） 】")
-        print("=" * 140)
+        print("\n" + "=" * 140, flush=True)
+        print("【 50銘柄一括バックテスト・予測結果一覧（動的トリプルバリア × 特徴量厳選 × AUCフィルタ） 】", flush=True)
+        print("=" * 140, flush=True)
         pd.set_option("display.max_columns", None)
         pd.set_option("display.width", 1400)
-        print(df_results.to_string(index=False))
-        print("=" * 140)
+        print(df_results.to_string(index=False), flush=True)
+        print("=" * 140, flush=True)
 
-        save_organized_results(df_results)
+        save_organized_results(df_results, verbose=True)
     else:
-        print("有効な結果が得られませんでした。")
+        print("有効な結果が得られませんでした。", flush=True)
 
 
 if __name__ == "__main__":
