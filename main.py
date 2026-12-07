@@ -1,5 +1,6 @@
 import datetime
-import os  # 追加: パス取得用
+import os
+from pathlib import Path
 import warnings
 import lightgbm as lgb
 import numpy as np
@@ -14,9 +15,22 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
 def download_clean_data(ticker, period):
-    df = yf.download(ticker, period=period, progress=False)
+    """株価データを取得し、マルチインデックス解除と日付の正規化を行う"""
+    df = yf.download(ticker, period=period, progress=False, auto_adjust=False)
+    if df.empty:
+        return df
+
+    # MultiIndex（yfinanceの新仕様）をフラット化
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
+
+    # タイムゾーンを除去し、時刻を00:00:00に統一（日米市場の日付ズレ防止）
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df.index = pd.to_datetime(df.index).normalize()
+
+    # 重複インデックスがあれば最新を残す
+    df = df[~df.index.duplicated(keep="last")]
     return df
 
 
@@ -95,8 +109,11 @@ def create_features(stock_data, macro_dfs):
     for col in ["Open", "High", "Low", "Close", "Volume"]:
         data[col] = stock_data[col]
 
+    # マクロ指標を個別株の日付に合わせて結合（休場日のズレを前方・後方補完）
     for name, series in macro_dfs.items():
-        data[f"{name}_Close"] = series.reindex(data.index).ffill()
+        combined_idx = data.index.union(series.index).sort_values()
+        aligned_series = series.reindex(combined_idx).ffill().bfill()
+        data[f"{name}_Close"] = aligned_series.reindex(data.index)
 
     data = data.dropna()
 
@@ -125,7 +142,7 @@ def create_features(stock_data, macro_dfs):
     bb_upper = ma20 + (std20 * 2)
     bb_lower = ma20 - (std20 * 2)
     data["BB_Width"] = (bb_upper - bb_lower) / ma20
-    data["BB_Position"] = (data["Close"] - bb_lower) / (bb_upper - bb_lower)
+    data["BB_Position"] = (data["Close"] - bb_lower) / (bb_upper - bb_lower).replace(0, np.nan)
 
     vol_ma5 = data["Volume"].rolling(5).mean()
     vol_ma20 = data["Volume"].rolling(20).mean()
@@ -134,12 +151,13 @@ def create_features(stock_data, macro_dfs):
 
     for name in macro_dfs.keys():
         col = f"{name}_Close"
-        data[f"{name}_Return_1d"] = data[col].pct_change(1)
-        data[f"{name}_Return_5d"] = data[col].pct_change(5)
-        ma5 = data[col].rolling(5).mean()
-        ma20 = data[col].rolling(20).mean()
-        data[f"{name}_MA5_Diff"] = (data[col] - ma5) / ma5.replace(0, np.nan)
-        data[f"{name}_MA20_Diff"] = (data[col] - ma20) / ma20.replace(0, np.nan)
+        if col in data.columns:
+            data[f"{name}_Return_1d"] = data[col].pct_change(1)
+            data[f"{name}_Return_5d"] = data[col].pct_change(5)
+            ma5 = data[col].rolling(5).mean()
+            ma20 = data[col].rolling(20).mean()
+            data[f"{name}_MA5_Diff"] = (data[col] - ma5) / ma5.replace(0, np.nan)
+            data[f"{name}_MA20_Diff"] = (data[col] - ma20) / ma20.replace(0, np.nan)
 
     if "VIX_Close" in data.columns:
         data["VIX_Level"] = data["VIX_Close"]
@@ -156,6 +174,9 @@ def create_features(stock_data, macro_dfs):
         f"{name}_Close" for name in macro_dfs.keys()
     }
     feature_cols = [c for c in data.columns if c not in exclude_cols]
+
+    # 無限大(inf)をNaNに置換
+    data = data.replace([np.inf, -np.inf], np.nan)
 
     return data, feature_cols
 
@@ -174,6 +195,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
         "importance_type": "gain",
         "random_state": 42,
         "verbose": -1,
+        "n_jobs": -1,
     }
 
     for train_idx, val_idx in tscv.split(X_dev):
@@ -210,6 +232,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
             "importance_type": "gain",
             "random_state": 42,
             "verbose": -1,
+            "n_jobs": -1,
         }
 
         aucs = []
@@ -245,6 +268,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
         "importance_type": "gain",
         "random_state": 42,
         "verbose": -1,
+        "n_jobs": -1,
         **study.best_params,
     }
 
@@ -276,6 +300,10 @@ def run_backtest_for_ticker(
 
         data = data.dropna(subset=all_features).copy()
         historical_data = data.dropna(subset=["Target", "Realized_Return"]).copy()
+        if len(historical_data) < 300:
+            print(f"[{ticker}] 前処理後の有効データ数が不足しているためスキップします。")
+            return None
+
         historical_data["Target"] = historical_data["Target"].astype(int)
 
         X = historical_data[all_features]
@@ -375,6 +403,61 @@ def run_backtest_for_ticker(
         return None
 
 
+def save_results_safely(df_results):
+    """どのような実行環境でも確実にCSVを保存し、保存場所を表示する関数"""
+    timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    csv_filename = f"top25_stock_prediction_results_{timestamp_str}.csv"
+
+    # 1. 保存候補ディレクトリのリストを作成
+    candidate_dirs = []
+
+    # (A) スクリプトファイル(.py)が存在するフォルダ
+    if "__file__" in globals():
+        candidate_dirs.append(Path(__file__).resolve().parent)
+
+    # (B) 現在の作業ディレクトリ (Jupyter / Colab / コマンド実行場所)
+    candidate_dirs.append(Path.cwd())
+
+    # (C) ユーザーの「ダウンロード」フォルダ (Windows/Mac共通で探しやすい場所)
+    downloads_dir = Path.home() / "Downloads"
+    if downloads_dir.exists():
+        candidate_dirs.append(downloads_dir)
+
+    # (D) ユーザーのホームディレクトリ
+    candidate_dirs.append(Path.home())
+
+    # 重複を除去しつつ順番を維持
+    unique_dirs = []
+    for d in candidate_dirs:
+        if d not in unique_dirs:
+            unique_dirs.append(d)
+
+    saved_paths = []
+    for target_dir in unique_dirs[:2]:  # スクリプトの場所（または作業フォルダ）とダウンロードフォルダの両方に保存を試みる
+        save_path = target_dir / csv_filename
+        try:
+            df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
+            if save_path.exists():
+                saved_paths.append(save_path)
+        except Exception as e:
+            print(f"[警告] {save_path} への保存をスキップしました: {e}")
+
+    if saved_paths:
+        print("\n✅ 結果をCSVファイルに正常に保存しました！")
+        for p in saved_paths:
+            print(f" 📁 保存先フルパス: {p}")
+
+        # Google Colab環境の場合はブラウザからの自動ダウンロードも実行
+        try:
+            from google.colab import files
+            files.download(str(saved_paths[0]))
+            print(" 🌐 Google Colabからブラウザへのダウンロードを開始しました。")
+        except ImportError:
+            pass
+    else:
+        print("\n❌ すべての候補先へのCSV保存に失敗しました。権限設定などを確認してください。")
+
+
 def main():
     # 日本株を代表する25銘柄のリスト（主要セクターを網羅）
     tickers = [
@@ -410,14 +493,14 @@ def main():
     sl_pct = 0.015
     max_holding_days = 5
     top_entry_percent = 25
-    n_trials = 50  # 25銘柄の処理時間を考慮し、1銘柄あたりの試行回数を調整
+    n_trials = 50
 
     macro_dfs = download_macro_data(period_data)
     print(f"\n対象銘柄リスト ({len(tickers)}件) の一括バックテストを開始します...\n")
 
     results = []
-    for ticker in tickers:
-        print(f"処理中 (特徴量選択・Optuna最適化・Walk-Forward検証): {ticker} ...")
+    for idx, ticker in enumerate(tickers, 1):
+        print(f"[{idx}/{len(tickers)}] 処理中 (特徴量選択・Optuna最適化・Walk-Forward検証): {ticker} ...")
         res = run_backtest_for_ticker(
             ticker=ticker,
             macro_dfs=macro_dfs,
@@ -442,27 +525,8 @@ def main():
         print(df_results.to_string(index=False))
         print("=" * 120)
 
-        today_str = datetime.date.today().strftime("%Y%m%d")
-        csv_filename = f"top25_stock_prediction_results_{today_str}.csv"
-        
-        # --- 変更点: 保存先の絶対パスを取得して表示・保存する ---
-        save_path = os.path.abspath(csv_filename)
-        try:
-            df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
-            print(f"結果をCSVファイルに正常に保存しました:")
-            print(f"保存先パス: {save_path}")
-            
-            # Google Colab環境の場合は自動ダウンロードも試みる
-            try:
-                from google.colab import files
-                files.download(save_path)
-                print("ブラウザへのダウンロードを開始しました。")
-            except ImportError:
-                pass 
-                
-        except Exception as e:
-            print(f"CSVファイルの保存に失敗しました: {e}")
-        # ----------------------------------------------------
+        # 確実にファイル保存を行う専用関数を呼び出し
+        save_results_safely(df_results)
     else:
         print("有効な結果が得られませんでした。")
 
