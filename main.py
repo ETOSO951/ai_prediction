@@ -14,6 +14,71 @@ warnings.filterwarnings("ignore")
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
+# 東証プライム主力50銘柄（コード: (銘柄名, セクター)）
+TICKER_DICT = {
+    # 半導体・製造装置・電子部品
+    "8035.T": ("東京エレクトロン", "半導体"),
+    "6920.T": ("レーザーテック", "半導体"),
+    "6857.T": ("アドバンテスト", "半導体"),
+    "6146.T": ("ディスコ", "半導体"),
+    "7735.T": ("SCREENホールディングス", "半導体"),
+    "6723.T": ("ルネサスエレクトロニクス", "半導体"),
+    "6981.T": ("村田製作所", "電子部品"),
+    "6762.T": ("TDK", "電子部品"),
+    "6861.T": ("キーエンス", "電子部品"),
+    "6594.T": ("ニデック", "電子部品"),
+    # 電機・重電・防衛・機械
+    "6501.T": ("日立製作所", "電機・重電"),
+    "6503.T": ("三菱電機", "電機・重電"),
+    "6702.T": ("富士通", "IT・電機"),
+    "6758.T": ("ソニーグループ", "電機・エンタメ"),
+    "7011.T": ("三菱重工業", "重工・防衛"),
+    "6301.T": ("小松製作所(コマツ)", "機械"),
+    "6367.T": ("ダイキン工業", "機械"),
+    # 自動車・輸送機器
+    "7203.T": ("トヨタ自動車", "自動車"),
+    "7267.T": ("本田技研工業(ホンダ)", "自動車"),
+    "7270.T": ("SUBARU", "自動車"),
+    "6902.T": ("デンソー", "自動車部品"),
+    # 銀行・保険・金融
+    "8306.T": ("三菱UFJフィナンシャルG", "銀行"),
+    "8316.T": ("三井住友フィナンシャルG", "銀行"),
+    "8411.T": ("みずほフィナンシャルG", "銀行"),
+    "8766.T": ("東京海上ホールディングス", "保険"),
+    "8591.T": ("オリックス", "その他金融"),
+    # 総合商社
+    "8058.T": ("三菱商事", "商社"),
+    "8001.T": ("伊藤忠商事", "商社"),
+    "8031.T": ("三井物産", "商社"),
+    "8002.T": ("丸紅", "商社"),
+    "8053.T": ("住友商事", "商社"),
+    # 情報・通信・ゲーム・エンタメ
+    "9984.T": ("ソフトバンクグループ", "情報・通信"),
+    "9432.T": ("日本電信電話(NTT)", "通信"),
+    "9433.T": ("KDDI", "通信"),
+    "9434.T": ("ソフトバンク", "通信"),
+    "7974.T": ("任天堂", "ゲーム"),
+    "9613.T": ("NTTデータグループ", "IT・情報"),
+    # 化学・素材・エネルギー
+    "4063.T": ("信越化学工業", "化学"),
+    "5401.T": ("日本製鉄", "鉄鋼"),
+    "1605.T": ("INPEX", "資源・エネルギー"),
+    # 医薬品・ヘルスケア
+    "4502.T": ("武田薬品工業", "医薬品"),
+    "4568.T": ("第一三共", "医薬品"),
+    "4519.T": ("中外製薬", "医薬品"),
+    "7741.T": ("HOYA", "精密機器"),
+    # 小売・食品・消費財
+    "9983.T": ("ファーストリテイリング", "小売"),
+    "3382.T": ("セブン＆アイ・HD", "小売"),
+    "2914.T": ("日本たばこ産業(JT)", "食品"),
+    "2502.T": ("アサヒグループHD", "食品"),
+    # 不動産・運輸・海運
+    "8801.T": ("三井不動産", "不動産"),
+    "9101.T": ("日本郵船", "海運"),
+}
+
+
 def download_clean_data(ticker, period):
     """株価データを取得し、マルチインデックス解除と日付の正規化を行う"""
     df = yf.download(ticker, period=period, progress=False, auto_adjust=False)
@@ -36,9 +101,11 @@ def download_macro_data(period="10y"):
         "FX": "USDJPY=X",   # ドル円
         "Index": "^N225",   # 日経平均
         "US": "^GSPC",      # S&P500
+        "NASDAQ": "^IXIC",  # ナスダック総合
+        "SOX": "^SOX",      # フィラデルフィア半導体指数
         "TNX": "^TNX",      # 米国10年債利回り
         "CL": "CL=F",       # WTI原油先物
-        "VIX": "^VIX",      # VIX（恐怖指数）
+        "VIX": "^VIX",      # VIX恐怖指数
     }
     macro_dfs = {}
     print("マクロ経済・市場データを取得中...")
@@ -59,18 +126,27 @@ def compute_rsi(series, window=14):
     return 100 - (100 / (1 + rs))
 
 
-def apply_triple_barrier(df, pt_pct=0.02, sl_pct=0.015, max_holding_days=5):
-    """トリプルバリア法によるラベリング"""
+def apply_dynamic_triple_barrier(
+    df, pt_mult=1.8, sl_mult=1.3, max_holding_days=5, min_barrier=0.01, max_barrier=0.06
+):
+    """動的ボラティリティ・トリプルバリア法"""
     closes = df["Close"].values
     highs = df["High"].values
     lows = df["Low"].values
+
+    daily_vol = pd.Series(closes).pct_change().rolling(20).std().bfill().fillna(0.015).values
     n = len(df)
 
     labels = np.full(n, np.nan)
     realized_returns = np.full(n, np.nan)
+    current_pt_pct = np.clip(daily_vol * pt_mult, min_barrier, max_barrier)
+    current_sl_pct = np.clip(daily_vol * sl_mult, min_barrier * 0.8, max_barrier * 0.8)
 
     for i in range(n - max_holding_days):
         entry_price = closes[i]
+        pt_pct = current_pt_pct[i]
+        sl_pct = current_sl_pct[i]
+
         upper_barrier = entry_price * (1.0 + pt_pct)
         lower_barrier = entry_price * (1.0 - sl_pct)
 
@@ -96,11 +172,11 @@ def apply_triple_barrier(df, pt_pct=0.02, sl_pct=0.015, max_holding_days=5):
         labels[i] = outcome_label
         realized_returns[i] = outcome_return
 
-    return labels, realized_returns
+    return labels, realized_returns, float(current_pt_pct[-1]), float(current_sl_pct[-1])
 
 
 def create_features(stock_data, macro_dfs):
-    """特徴量エンジニアリング（マクロ指標・VIX・テクニカル指標の追加）"""
+    """特徴量エンジニアリング"""
     data = pd.DataFrame(index=stock_data.index)
     for col in ["Open", "High", "Low", "Close", "Volume"]:
         data[col] = stock_data[col]
@@ -119,13 +195,24 @@ def create_features(stock_data, macro_dfs):
         ma = data["Close"].rolling(win).mean()
         data[f"MA{win}_Diff"] = (data["Close"] - ma) / ma
 
+    prev_close = data["Close"].shift(1)
+    data["Overnight_Gap"] = (data["Open"] - prev_close) / prev_close
     data["Intraday_Return"] = (data["Close"] - data["Open"]) / data["Open"]
     data["High_Low_Range"] = (data["High"] - data["Low"]) / data["Close"]
+
+    tr1 = data["High"] - data["Low"]
+    tr2 = (data["High"] - prev_close).abs()
+    tr3 = (data["Low"] - prev_close).abs()
+    true_range = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    data["ATR_14_Ratio"] = true_range.rolling(14).mean() / data["Close"]
+
     data["Volatility_5d"] = data["Return_1d"].rolling(5).std()
     data["Volatility_20d"] = data["Return_1d"].rolling(20).std()
     data["Volatility_60d"] = data["Return_1d"].rolling(60).std()
+    data["Risk_Adj_Return_20d"] = data["Return_20d"] / (data["Volatility_20d"] * np.sqrt(20)).replace(0, np.nan)
 
     data["RSI_14"] = compute_rsi(data["Close"], 14)
+    data["RSI_Diff_3d"] = data["RSI_14"].diff(3)
     ema12 = data["Close"].ewm(span=12, adjust=False).mean()
     ema26 = data["Close"].ewm(span=26, adjust=False).mean()
     macd = ema12 - ema26
@@ -175,7 +262,10 @@ def create_features(stock_data, macro_dfs):
     return data, feature_cols
 
 
-def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=10):
+def select_features_and_tune_optuna(
+    X_dev, y_dev, max_holding_days=5, n_trials=25, max_features=20
+):
+    """上位max_features個に特徴量を厳選し、Optunaでチューニング"""
     tscv = TimeSeriesSplit(n_splits=4, gap=max_holding_days)
 
     importances = np.zeros(X_dev.shape[1])
@@ -186,6 +276,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
         "max_depth": 4,
         "subsample": 0.8,
         "colsample_bytree": 0.8,
+        "class_weight": "balanced",
         "importance_type": "gain",
         "random_state": 42,
         "verbose": -1,
@@ -204,8 +295,10 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
         importances += model.feature_importances_ / tscv.n_splits
 
     imp_series = pd.Series(importances, index=X_dev.columns).sort_values(ascending=False)
-    selected_features = imp_series[imp_series > 0].index.tolist()
-    if len(selected_features) < 5:
+    positive_features = imp_series[imp_series > 0].index.tolist()
+
+    selected_features = positive_features[:max_features]
+    if len(selected_features) < 8:
         selected_features = imp_series.head(10).index.tolist()
 
     X_dev_sel = X_dev[selected_features]
@@ -214,15 +307,16 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
     def objective(trial):
         params = {
             "n_estimators": 300,
-            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.08, log=True),
-            "num_leaves": trial.suggest_int("num_leaves", 7, 31),
-            "max_depth": trial.suggest_int("max_depth", 3, 6),
-            "min_child_samples": trial.suggest_int("min_child_samples", 15, 60),
-            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.06, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 7, 25),
+            "max_depth": trial.suggest_int("max_depth", 3, 5),
+            "min_child_samples": trial.suggest_int("min_child_samples", 20, 70),
+            "subsample": trial.suggest_float("subsample", 0.6, 0.95),
             "subsample_freq": 1,
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 0.95),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-2, 10.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 10.0, log=True),
+            "class_weight": "balanced",
             "importance_type": "gain",
             "random_state": 42,
             "verbose": -1,
@@ -259,6 +353,7 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
     best_params = {
         "n_estimators": 300,
         "subsample_freq": 1,
+        "class_weight": "balanced",
         "importance_type": "gain",
         "random_state": 42,
         "verbose": -1,
@@ -271,23 +366,26 @@ def select_features_and_tune_optuna(X_dev, y_dev, max_holding_days=5, n_trials=1
 
 def run_backtest_for_ticker(
     ticker,
+    company_name,
+    sector,
     macro_dfs,
     period_data="10y",
-    pt_pct=0.02,
-    sl_pct=0.015,
+    pt_mult=1.8,
+    sl_mult=1.3,
     max_holding_days=5,
-    top_entry_percent=25,
-    n_trials=10,
+    top_entry_percent=20,
+    n_trials=25,
+    max_features=20,
 ):
     try:
         stock_data = download_clean_data(ticker, period_data)
         if stock_data.empty or len(stock_data) < 600:
-            print(f"[{ticker}] データが不足しているためスキップします。")
+            print(f"[{ticker} {company_name}] データが不足しているためスキップします。")
             return None
 
         data, all_features = create_features(stock_data, macro_dfs)
-        labels, realized_returns = apply_triple_barrier(
-            data, pt_pct=pt_pct, sl_pct=sl_pct, max_holding_days=max_holding_days
+        labels, realized_returns, latest_pt, latest_sl = apply_dynamic_triple_barrier(
+            data, pt_mult=pt_mult, sl_mult=sl_mult, max_holding_days=max_holding_days
         )
         data["Target"] = labels
         data["Realized_Return"] = realized_returns
@@ -295,7 +393,7 @@ def run_backtest_for_ticker(
         data = data.dropna(subset=all_features).copy()
         historical_data = data.dropna(subset=["Target", "Realized_Return"]).copy()
         if len(historical_data) < 300:
-            print(f"[{ticker}] 前処理後の有効データ数が不足しているためスキップします。")
+            print(f"[{ticker} {company_name}] 有効データ数が不足しているためスキップします。")
             return None
 
         historical_data["Target"] = historical_data["Target"].astype(int)
@@ -309,7 +407,11 @@ def run_backtest_for_ticker(
         X_dev, y_dev = X.iloc[:dev_end], y.iloc[:dev_end]
 
         selected_features, top3_features, best_params = select_features_and_tune_optuna(
-            X_dev, y_dev, max_holding_days=max_holding_days, n_trials=n_trials
+            X_dev,
+            y_dev,
+            max_holding_days=max_holding_days,
+            n_trials=n_trials,
+            max_features=max_features,
         )
 
         X_sel = X[selected_features]
@@ -375,15 +477,28 @@ def run_backtest_for_ticker(
 
         latest_X = data.iloc[[-1]][selected_features]
         next_prob = final_model.predict_proba(latest_X)[0, 1]
-        next_pred = "買い" if next_prob >= final_threshold else "様子見"
+
+        is_reliable_model = (auc >= 0.55) and (avg_ret > all_days_ret)
+        if next_prob >= final_threshold:
+            if is_reliable_model and win_rate >= 55.0:
+                next_pred = "買い(厳選)"
+            elif is_reliable_model:
+                next_pred = "買い"
+            else:
+                next_pred = "見送り(精度不足)"
+        else:
+            next_pred = "様子見"
 
         return {
-            "銘柄": ticker,
+            "銘柄コード": ticker,
+            "銘柄名": company_name,
+            "セクター": sector,
             "最新AI判定": next_pred,
             "利食い到達確率": f"{next_prob * 100:.1f}%",
+            "目標利食い/損切り": f"+{latest_pt * 100:.1f}% / -{latest_sl * 100:.1f}%",
             "勝率(%)": round(win_rate, 2),
-            "平均リターン(%)": round(avg_ret, 3),
-            "毎日エントリー平均(%)": round(all_days_ret, 3),
+            "AI平均リターン(%)": round(avg_ret, 3),
+            "毎日平均リターン(%)": round(all_days_ret, 3),
             "エントリー回数": len(selected_days),
             "的中率(Precision)": round(precision * 100, 2),
             "AUC": round(auc, 4),
@@ -393,61 +508,140 @@ def run_backtest_for_ticker(
         }
 
     except Exception as e:
-        print(f"[{ticker}] エラー発生: {e}")
+        print(f"[{ticker} {company_name}] エラー発生: {e}")
         return None
 
 
-def main():
-    tickers = [
-        "7203.T",  # トヨタ自動車 (自動車)
-        "7267.T",  # 本田技研工業 (自動車)
-        "8306.T",  # 三菱UFJフィナンシャル・グループ (銀行)
-        "8316.T",  # 三井住友フィナンシャルグループ (銀行)
-        "8411.T",  # みずほフィナンシャルグループ (銀行)
-        "9984.T",  # ソフトバンクグループ (情報・通信)
-        "9432.T",  # 日本電信電話 / NTT (通信)
-        "9433.T",  # KDDI (通信)
-        "6758.T",  # ソニーグループ (電機・エンタメ)
-        "6501.T",  # 日立製作所 (電機・重電)
-        "6861.T",  # キーエンス (電気機器)
-        "7974.T",  # 任天堂 (ゲーム)
-        "8035.T",  # 東京エレクトロン (半導体製造装置)
-        "6920.T",  # レーザーテック (半導体関連)
-        "8058.T",  # 三菱商事 (総合商社)
-        "8001.T",  # 伊藤忠商事 (総合商社)
-        "2914.T",  # 日本たばこ産業 / JT (食料品・高配当)
-        "2503.T",  # キリンホールディングス (食料品)
-        "4502.T",  # 武田薬品工業 (医薬品)
-        "4568.T",  # 第一三共 (医薬品)
-        "3382.T",  # セブン＆アイ・ホールディングス (小売)
-        "4063.T",  # 信越化学工業 (化学)
-        "6301.T",  # 小松製作所 / コマツ (機械)
-        "8801.T",  # 三井不動産 (不動産)
-        "9020.T",  # 東日本旅客鉄道 / JR東日本 (陸運・インフラ)
-    ]
-    period_data = "10y"
+def df_to_markdown_table(df):
+    """外部ライブラリ(tabulate)不要でDataFrameを綺麗なMarkdownテーブルに変換する"""
+    if df.empty:
+        return "_該当する銘柄はありません。_\n"
 
-    pt_pct = 0.020
-    sl_pct = 0.015
+    df_disp = df.copy()
+    # 視認性を高めるため判定にカラーアイコンを付与
+    badge_map = {
+        "買い(厳選)": "🟢 **買い(厳選)**",
+        "買い": "🟡 **買い**",
+        "様子見": "⚪ 様子見",
+        "見送り(精度不足)": "⚫ 見送り(精度不足)",
+    }
+    if "最新AI判定" in df_disp.columns:
+        df_disp["最新AI判定"] = df_disp["最新AI判定"].map(lambda x: badge_map.get(x, x))
+
+    headers = list(df_disp.columns)
+    header_line = "| " + " | ".join(headers) + " |"
+    sep_line = "| " + " | ".join(["---"] * len(headers)) + " |"
+
+    rows = []
+    for _, row in df_disp.iterrows():
+        row_vals = [str(val).replace("|", "\\|") for val in row.values]
+        rows.append("| " + " | ".join(row_vals) + " |")
+
+    return "\n".join([header_line, sep_line] + rows) + "\n"
+
+
+def save_organized_results(df_results):
+    """
+    CSV3種類とGitHub閲覧用のMarkdownダッシュボード(results/README.md)を保存する
+    """
+    jst_tz = datetime.timezone(datetime.timedelta(hours=9))
+    now_jst = datetime.datetime.now(jst_tz)
+    month_str = now_jst.strftime("%Y-%m")
+    today_str = now_jst.strftime("%Y%m%d")
+    datetime_disp = now_jst.strftime("%Y年%m月%d日 %H:%M (JST)")
+
+    base_dir = Path.cwd() / "results"
+    month_dir = base_dir / month_str
+    month_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. 月別フォルダへのアーカイブCSV保存
+    dated_path = month_dir / f"stock_prediction_{today_str}.csv"
+    df_results.to_csv(dated_path, index=False, encoding="utf-8-sig")
+
+    # 2. 最新全銘柄CSV保存
+    latest_path = base_dir / "latest_prediction.csv"
+    df_results.to_csv(latest_path, index=False, encoding="utf-8-sig")
+
+    # 3. 買いシグナル銘柄のみのCSV保存
+    df_buy = df_results[df_results["最新AI判定"].isin(["買い(厳選)", "買い"])].copy()
+    buy_path = base_dir / "buy_signals_latest.csv"
+    df_buy.to_csv(buy_path, index=False, encoding="utf-8-sig")
+
+    # 4. GitHub表示用 Markdownダッシュボード (results/README.md) の生成
+    strict_buy_count = (df_results["最新AI判定"] == "買い(厳選)").sum()
+    normal_buy_count = (df_results["最新AI判定"] == "買い").sum()
+    avg_auc = df_results["AUC"].mean()
+    high_auc_count = (df_results["AUC"] >= 0.60).sum()
+
+    md_lines = [
+        "# 📈 AI株価予測ダッシュボード（東証プライム主力50銘柄）",
+        "",
+        f"**最終更新日時:** `{datetime_disp}`  ",
+        "**モデル仕様:** 動的ボラティリティ・トリプルバリア法（最大保有5営業日） × LightGBM（特徴量上位20個厳選・Optuna最適化） × Walk-Forward検証",
+        "",
+        "## 📌 本日のサマリー",
+        f"- **解析対象銘柄数:** {len(df_results)} 銘柄",
+        f"- **🟢 買い(厳選) シグナル:** **{strict_buy_count} 銘柄** （AUC 0.55以上 ＆ 勝率55%以上 ＆ 毎日平均より高リターン）",
+        f"- **🟡 買い シグナル:** **{normal_buy_count} 銘柄** （AUC 0.55以上 ＆ 毎日平均より高リターン）",
+        f"- **モデル全体平均AUC:** `{avg_auc:.4f}` （AUC 0.60以上の高適合銘柄: {high_auc_count}銘柄）",
+        "",
+        "---",
+        "",
+        "## 🎯 本日の「買い」シグナル銘柄一覧",
+        "",
+        df_to_markdown_table(df_buy),
+        "",
+        "---",
+        "",
+        "## 📊 全銘柄バックテスト・予測結果一覧（AI判定・AUC順）",
+        "",
+        df_to_markdown_table(df_results),
+        "",
+        "---",
+        "### 📁 フォルダ内のファイル構成",
+        "- `buy_signals_latest.csv` : 最新日の「買い(厳選)」「買い」シグナル銘柄のみのCSV",
+        "- `latest_prediction.csv` : 最新日の全50銘柄の結果CSV",
+        f"- `{month_str}/stock_prediction_{today_str}.csv` : 日次アーカイブCSV",
+    ]
+
+    readme_path = base_dir / "README.md"
+    readme_path.write_text("\n".join(md_lines), encoding="utf-8")
+
+    print("\n✅ ディレクトリ整理・CSVおよびMarkdownダッシュボードの保存が完了しました:")
+    print(f" 📄 GitHubダッシュボード: {readme_path}")
+    print(f" 📁 買いシグナルCSV     : {buy_path} (該当: {len(df_buy)}銘柄)")
+    print(f" 📁 最新全銘柄CSV       : {latest_path}")
+    print(f" 📁 月別アーカイブCSV   : {dated_path}")
+
+
+def main():
+    period_data = "10y"
+    pt_mult = 1.8
+    sl_mult = 1.3
     max_holding_days = 5
-    top_entry_percent = 25
-    n_trials = 50
+    top_entry_percent = 20
+    n_trials = 25
+    max_features = 20
 
     macro_dfs = download_macro_data(period_data)
-    print(f"\n対象銘柄リスト ({len(tickers)}件) の一括バックテストを開始します...\n")
+    total_tickers = len(TICKER_DICT)
+    print(f"\n対象銘柄リスト ({total_tickers}銘柄) の一括バックテストを開始します...\n")
 
     results = []
-    for idx, ticker in enumerate(tickers, 1):
-        print(f"[{idx}/{len(tickers)}] 処理中 (特徴量選択・Optuna最適化・Walk-Forward検証): {ticker} ...")
+    for idx, (ticker, (company_name, sector)) in enumerate(TICKER_DICT.items(), 1):
+        print(f"[{idx}/{total_tickers}] 処理中: {ticker} ({company_name} / {sector}) ...")
         res = run_backtest_for_ticker(
             ticker=ticker,
+            company_name=company_name,
+            sector=sector,
             macro_dfs=macro_dfs,
             period_data=period_data,
-            pt_pct=pt_pct,
-            sl_pct=sl_pct,
+            pt_mult=pt_mult,
+            sl_mult=sl_mult,
             max_holding_days=max_holding_days,
             top_entry_percent=top_entry_percent,
             n_trials=n_trials,
+            max_features=max_features,
         )
         if res:
             results.append(res)
@@ -455,23 +649,23 @@ def main():
     if results:
         df_results = pd.DataFrame(results)
 
-        print("\n" + "=" * 120)
-        print("【 25銘柄一括バックテスト・予測結果一覧（トリプルバリア法 × Optuna × Walk-Forward） 】")
-        print("=" * 120)
+        priority_map = {"買い(厳選)": 0, "買い": 1, "様子見": 2, "見送り(精度不足)": 3}
+        df_results["_sort_key"] = df_results["最新AI判定"].map(priority_map).fillna(9)
+        df_results = (
+            df_results.sort_values(by=["_sort_key", "AUC"], ascending=[True, False])
+            .drop(columns=["_sort_key"])
+            .reset_index(drop=True)
+        )
+
+        print("\n" + "=" * 140)
+        print("【 50銘柄一括バックテスト・予測結果一覧（動的トリプルバリア × 特徴量厳選 × AUCフィルタ） 】")
+        print("=" * 140)
         pd.set_option("display.max_columns", None)
-        pd.set_option("display.width", 1200)
+        pd.set_option("display.width", 1400)
         print(df_results.to_string(index=False))
-        print("=" * 120)
+        print("=" * 140)
 
-        # 日本標準時(JST)で日付を取得し、GitHub Actionsの「git add stock_prediction_results_*.csv」に合致する名前で保存
-        jst_tz = datetime.timezone(datetime.timedelta(hours=9))
-        today_str = datetime.datetime.now(jst_tz).strftime("%Y%m%d")
-        csv_filename = f"stock_prediction_results_{today_str}.csv"
-
-        # リポジトリ直下（カレントディレクトリ）に保存
-        save_path = Path.cwd() / csv_filename
-        df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
-        print(f"\n結果をCSVファイルに保存しました: {save_path}")
+        save_organized_results(df_results)
     else:
         print("有効な結果が得られませんでした。")
 
