@@ -20,16 +20,12 @@ def download_clean_data(ticker, period):
     if df.empty:
         return df
 
-    # MultiIndex（yfinanceの新仕様）をフラット化
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    # タイムゾーンを除去し、時刻を00:00:00に統一（日米市場の日付ズレ防止）
     if df.index.tz is not None:
         df.index = df.index.tz_localize(None)
     df.index = pd.to_datetime(df.index).normalize()
-
-    # 重複インデックスがあれば最新を残す
     df = df[~df.index.duplicated(keep="last")]
     return df
 
@@ -109,7 +105,6 @@ def create_features(stock_data, macro_dfs):
     for col in ["Open", "High", "Low", "Close", "Volume"]:
         data[col] = stock_data[col]
 
-    # マクロ指標を個別株の日付に合わせて結合（休場日のズレを前方・後方補完）
     for name, series in macro_dfs.items():
         combined_idx = data.index.union(series.index).sort_values()
         aligned_series = series.reindex(combined_idx).ffill().bfill()
@@ -175,7 +170,6 @@ def create_features(stock_data, macro_dfs):
     }
     feature_cols = [c for c in data.columns if c not in exclude_cols]
 
-    # 無限大(inf)をNaNに置換
     data = data.replace([np.inf, -np.inf], np.nan)
 
     return data, feature_cols
@@ -403,63 +397,7 @@ def run_backtest_for_ticker(
         return None
 
 
-def save_results_safely(df_results):
-    """どのような実行環境でも確実にCSVを保存し、保存場所を表示する関数"""
-    timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_filename = f"top25_stock_prediction_results_{timestamp_str}.csv"
-
-    # 1. 保存候補ディレクトリのリストを作成
-    candidate_dirs = []
-
-    # (A) スクリプトファイル(.py)が存在するフォルダ
-    if "__file__" in globals():
-        candidate_dirs.append(Path(__file__).resolve().parent)
-
-    # (B) 現在の作業ディレクトリ (Jupyter / Colab / コマンド実行場所)
-    candidate_dirs.append(Path.cwd())
-
-    # (C) ユーザーの「ダウンロード」フォルダ (Windows/Mac共通で探しやすい場所)
-    downloads_dir = Path.home() / "Downloads"
-    if downloads_dir.exists():
-        candidate_dirs.append(downloads_dir)
-
-    # (D) ユーザーのホームディレクトリ
-    candidate_dirs.append(Path.home())
-
-    # 重複を除去しつつ順番を維持
-    unique_dirs = []
-    for d in candidate_dirs:
-        if d not in unique_dirs:
-            unique_dirs.append(d)
-
-    saved_paths = []
-    for target_dir in unique_dirs[:2]:  # スクリプトの場所（または作業フォルダ）とダウンロードフォルダの両方に保存を試みる
-        save_path = target_dir / csv_filename
-        try:
-            df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
-            if save_path.exists():
-                saved_paths.append(save_path)
-        except Exception as e:
-            print(f"[警告] {save_path} への保存をスキップしました: {e}")
-
-    if saved_paths:
-        print("\n✅ 結果をCSVファイルに正常に保存しました！")
-        for p in saved_paths:
-            print(f" 📁 保存先フルパス: {p}")
-
-        # Google Colab環境の場合はブラウザからの自動ダウンロードも実行
-        try:
-            from google.colab import files
-            files.download(str(saved_paths[0]))
-            print(" 🌐 Google Colabからブラウザへのダウンロードを開始しました。")
-        except ImportError:
-            pass
-    else:
-        print("\n❌ すべての候補先へのCSV保存に失敗しました。権限設定などを確認してください。")
-
-
 def main():
-    # 日本株を代表する25銘柄のリスト（主要セクターを網羅）
     tickers = [
         "7203.T",  # トヨタ自動車 (自動車)
         "7267.T",  # 本田技研工業 (自動車)
@@ -525,8 +463,15 @@ def main():
         print(df_results.to_string(index=False))
         print("=" * 120)
 
-        # 確実にファイル保存を行う専用関数を呼び出し
-        save_results_safely(df_results)
+        # 日本標準時(JST)で日付を取得し、GitHub Actionsの「git add stock_prediction_results_*.csv」に合致する名前で保存
+        jst_tz = datetime.timezone(datetime.timedelta(hours=9))
+        today_str = datetime.datetime.now(jst_tz).strftime("%Y%m%d")
+        csv_filename = f"stock_prediction_results_{today_str}.csv"
+
+        # リポジトリ直下（カレントディレクトリ）に保存
+        save_path = Path.cwd() / csv_filename
+        df_results.to_csv(save_path, index=False, encoding="utf-8-sig")
+        print(f"\n結果をCSVファイルに保存しました: {save_path}")
     else:
         print("有効な結果が得られませんでした。")
 
